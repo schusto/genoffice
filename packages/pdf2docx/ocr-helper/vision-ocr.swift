@@ -16,6 +16,12 @@
  * transparent-background bitmaps (text lives in the alpha channel, RGB is
  * black-on-black). PDFium page renders are white-backed, so the pipeline is
  * safe; standalone callers must flatten alpha first.
+ *
+ * Fallback (COW-82, 2026-12-14): on macOS 27.x the .accurate model can be
+ * unavailable, and VNRecognizeTextRequest then fails with a generic
+ * Foundation._GenericObjCError ("nilError") on EVERY image. .fast is bundled
+ * and works. When accurate fails, retry with a fast request (same handler)
+ * and note the degradation in the JSON output as "level".
  */
 import AppKit
 import Foundation
@@ -39,11 +45,30 @@ if CommandLine.arguments.count > 1, !CommandLine.arguments[1].isEmpty {
 }
 
 let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+var level = "accurate"
+var used = request
 do {
     try handler.perform([request])
 } catch {
-    FileHandle.standardError.write("recognition failed: \(error)\n".data(using: .utf8)!)
-    exit(3)
+    // The accurate model may be missing on this system (COW-82): generic
+    // Foundation error, empty userInfo. Degrade to the bundled fast model
+    // instead of failing.
+    let fast = VNRecognizeTextRequest()
+    fast.recognitionLevel = .fast
+    fast.usesLanguageCorrection = request.usesLanguageCorrection
+    fast.automaticallyDetectsLanguage = request.automaticallyDetectsLanguage
+    fast.recognitionLanguages = request.recognitionLanguages
+    do {
+        try handler.perform([fast])
+        used = fast
+        level = "fast (accurate unavailable)"
+        FileHandle.standardError.write(
+            "accurate recognition failed (\(error)); fell back to fast\n".data(using: .utf8)!
+        )
+    } catch {
+        FileHandle.standardError.write("recognition failed: \(error)\n".data(using: .utf8)!)
+        exit(3)
+    }
 }
 
 /// paper-tone share: fraction of sampled pixels whose min channel reads as
@@ -78,7 +103,7 @@ func rect(_ b: CGRect) -> [Double] {
 }
 
 var lines: [[String: Any]] = []
-for obs in request.results ?? [] {
+for obs in used.results ?? [] {
     guard let cand = obs.topCandidates(1).first, !cand.string.isEmpty else { continue }
     var chars: [[String: Any]] = []
     let s = cand.string
@@ -103,5 +128,6 @@ for obs in request.results ?? [] {
 let out = try JSONSerialization.data(withJSONObject: [
     "lines": lines,
     "paper": paperShare(cg),
+    "level": level,
 ] as [String: Any])
 FileHandle.standardOutput.write(out)
